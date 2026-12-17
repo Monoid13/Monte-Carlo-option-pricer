@@ -10,6 +10,7 @@ from .options import (
     EuropeanOption,
     LookbackOption,
 )
+from .native import native_available, price_native
 from .pricer import MonteCarloPricer, PricingResult
 
 __all__ = [
@@ -24,6 +25,8 @@ __all__ = [
     "black_scholes_price",
     "black_scholes_greeks",
     "mc_greeks",
+    "price_native",
+    "native_available",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

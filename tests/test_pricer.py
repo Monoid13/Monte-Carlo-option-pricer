@@ -151,3 +151,171 @@ def test_cli_runs(capsys):
     main(["european", "--paths", "20000", "--greeks"])
     out = capsys.readouterr().out
     assert "Monte Carlo" in out and "Black-Scholes" in out and "delta" in out
+
+
+def test_american_european_control_variate():
+    model, opt = GBM(36, 0.06, 0.2), AmericanOption(40, 1.0, "put")
+    for antithetic in (False, True):
+        plain = MonteCarloPricer(model, 50_000, 50, antithetic=antithetic, seed=9).price(opt)
+        cv = MonteCarloPricer(model, 50_000, 50, antithetic=antithetic, seed=9, control_variate=True).price(opt)
+        # Beta is fitted after antithetic pairing, so the control never hurts.
+        assert cv.std_error < plain.std_error
+        assert cv.price == pytest.approx(4.478, abs=0.03)
+
+
+def test_option_validation_at_construction():
+    with pytest.raises(ValueError):
+        AsianOption(K, T, average="harmonic")
+    with pytest.raises(ValueError):
+        BarrierOption(K, T, barrier=-5)
+
+
+# ---------------------------------------------------------------- sobol QMC
+def test_brownian_bridge_covariance():
+    from mcpricer.qmc import BrownianBridge
+
+    for d in (1, 2, 5, 16):
+        z = np.random.default_rng(0).standard_normal((100_000, d))
+        w = np.cumsum(BrownianBridge(d).increments(z), axis=1)
+        t = np.arange(1, d + 1)
+        cov = np.atleast_2d(np.cov(w.T))
+        assert np.allclose(cov, np.minimum.outer(t, t), atol=0.05 * d)
+
+
+def test_sobol_european_and_geometric_asian():
+    sobol = MonteCarloPricer(MODEL, 2**15, 1, seed=1, sampler="sobol")
+    res = sobol.price(EuropeanOption(K, T))
+    assert within(res, black_scholes_price(S0, K, T, R, SIGMA))
+    exact = geometric_asian_price(S0, K, T, R, SIGMA, 32)
+    asian = MonteCarloPricer(MODEL, 2**15, 32, seed=1, sampler="sobol").price(AsianOption(K, T, average="geometric"))
+    assert within(asian, exact)
+    pseudo = MonteCarloPricer(MODEL, 2**15, 32, seed=1).price(AsianOption(K, T, average="geometric"))
+    assert asian.std_error < pseudo.std_error / 5
+
+
+def test_sobol_reproducible_and_rounds_paths():
+    a = MonteCarloPricer(MODEL, 1000, 8, seed=4, sampler="sobol", qmc_replicates=8)
+    assert a.n_paths % 16 == 0 and a.n_paths >= 1000
+    b = MonteCarloPricer(MODEL, 1000, 8, seed=4, sampler="sobol", qmc_replicates=8)
+    assert a.price(AsianOption(K, T)).price == b.price(AsianOption(K, T)).price
+    with pytest.raises(ValueError):
+        MonteCarloPricer(MODEL, 1000, sampler="halton")
+
+
+def test_sobol_american():
+    res = MonteCarloPricer(GBM(36, 0.06, 0.2), 2**15, 50, seed=9, sampler="sobol").price(
+        AmericanOption(40, 1.0, "put"))
+    assert res.price == pytest.approx(4.478, abs=0.03)
+
+
+# ----------------------------------------------- pathwise / likelihood ratio
+@pytest.mark.parametrize("kind", ["call", "put"])
+@pytest.mark.parametrize("method", ["pathwise", "lr"])
+def test_estimator_greeks_match_black_scholes(kind, method):
+    model = GBM(S0, R, SIGMA, q=0.02)
+    pricer = MonteCarloPricer(model, 200_000, 1, seed=12)
+    g, e = mc_greeks(pricer, EuropeanOption(K, T, kind), method=method, return_errors=True)
+    bs = black_scholes_greeks(S0, K, T, R, SIGMA, 0.02, kind)
+    for name in ("delta", "gamma", "vega", "rho"):
+        assert abs(g[name] - bs[name]) < 4 * e[name], name
+    assert g["theta"] == pytest.approx(bs["theta"], rel=0.05)
+
+
+def test_pathwise_beats_likelihood_ratio_on_smooth_payoff():
+    pricer = MonteCarloPricer(MODEL, 50_000, 1, seed=1)
+    _, pw = mc_greeks(pricer, EuropeanOption(K, T), method="pathwise", return_errors=True)
+    _, lr = mc_greeks(pricer, EuropeanOption(K, T), method="lr", return_errors=True)
+    assert pw["delta"] < lr["delta"] / 3 and pw["vega"] < lr["vega"] / 2
+
+
+def test_pathwise_asian_matches_bump():
+    pricer = MonteCarloPricer(MODEL, 50_000, 16, seed=2)
+    opt = AsianOption(K, T)
+    pw, err = mc_greeks(pricer, opt, method="pathwise", return_errors=True)
+    bump = mc_greeks(pricer, opt, method="bump")
+    assert abs(pw["delta"] - bump["delta"]) < 4 * err["delta"]
+    assert abs(pw["vega"] - bump["vega"]) < 4 * err["vega"]
+    assert abs(pw["rho"] - bump["rho"]) < 4 * err["rho"]
+
+
+def test_pathwise_floating_lookback_is_homogeneous():
+    # A floating-strike lookback is homogeneous of degree one in S0, so delta = price / S0.
+    pricer = MonteCarloPricer(MODEL, 20_000, 20, seed=3)
+    g = mc_greeks(pricer, LookbackOption(K, T, floating=True), method="pathwise")
+    assert g["delta"] == pytest.approx(g["price"] / S0, rel=1e-10)
+
+
+def test_likelihood_ratio_barrier():
+    far = BarrierOption(K, T, barrier=1e6)
+    g, e = mc_greeks(MonteCarloPricer(MODEL, 200_000, 4, seed=5), far, method="lr", return_errors=True)
+    bs = black_scholes_greeks(S0, K, T, R, SIGMA)
+    for name in ("delta", "vega", "rho"):
+        assert abs(g[name] - bs[name]) < 4 * e[name], name
+    # Close to an up-and-out barrier the delta turns negative.
+    near = mc_greeks(MonteCarloPricer(MODEL, 100_000, 12, seed=5), BarrierOption(K, T, barrier=115), method="lr")
+    assert near["delta"] < 0
+
+
+def test_greeks_method_selection():
+    from mcpricer.greeks import resolve_method
+
+    assert resolve_method(EuropeanOption(K, T), "auto") == "pathwise"
+    assert resolve_method(BarrierOption(K, T, barrier=120), "auto") == "likelihood_ratio"
+    assert resolve_method(AmericanOption(K, T), "auto") == "bump"
+    with pytest.raises(ValueError):
+        resolve_method(BarrierOption(K, T, barrier=120), "pathwise")
+    with pytest.raises(ValueError):
+        resolve_method(AmericanOption(K, T), "lr")
+    # Estimator Greeks do not need a seed.
+    g = mc_greeks(MonteCarloPricer(MODEL, 10_000, 1), EuropeanOption(K, T), method="pathwise")
+    assert g["delta"] == pytest.approx(0.6368, abs=0.02)
+
+
+# ------------------------------------------------------------ native engine
+native = pytest.importorskip("mcpricer.native")
+needs_native = pytest.mark.skipif(not native.native_available(), reason="C++ engine not built")
+
+
+@needs_native
+@pytest.mark.parametrize("kind", ["call", "put"])
+def test_native_european(kind):
+    res = native.price_native(MODEL, EuropeanOption(K, T, kind), 1_000_000, seed=1)
+    assert within(res, black_scholes_price(S0, K, T, R, SIGMA, kind=kind))
+
+
+@needs_native
+def test_native_thread_count_invariant():
+    opt = AsianOption(K, T)
+    prices = {native.price_native(MODEL, opt, 100_000, 50, seed=3, threads=t).price for t in (1, 2, 3, 4)}
+    assert len(prices) == 1
+
+
+@needs_native
+@pytest.mark.parametrize("option", [
+    AsianOption(K, T), AsianOption(K, T, "put", average="geometric"),
+    BarrierOption(K, T, barrier=120), BarrierOption(K, T, "put", barrier=90, barrier_type="down-and-in"),
+    LookbackOption(K, T), LookbackOption(K, T, "put", floating=True),
+])
+def test_native_matches_numpy(option):
+    a = native.price_native(MODEL, option, 200_000, 32, seed=1)
+    b = MonteCarloPricer(MODEL, 200_000, 32, seed=2).price(option)
+    assert abs(a.price - b.price) < 4 * np.hypot(a.std_error, b.std_error)
+
+
+@needs_native
+def test_native_geometric_asian_closed_form():
+    res = native.price_native(MODEL, AsianOption(K, T, average="geometric"), 500_000, 12, seed=8)
+    assert within(res, geometric_asian_price(S0, K, T, R, SIGMA, 12))
+
+
+@needs_native
+def test_native_rejects_american():
+    with pytest.raises(ValueError):
+        native.price_native(MODEL, AmericanOption(K, T), 1000)
+
+
+def test_cli_sobol_and_greek_methods(capsys):
+    main(["asian", "--paths", "4096", "--steps", "16", "--sampler", "sobol",
+          "--greeks", "--greeks-method", "pathwise"])
+    out = capsys.readouterr().out
+    assert "Monte Carlo" in out and "pathwise" in out and "vega" in out

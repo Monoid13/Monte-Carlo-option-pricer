@@ -25,7 +25,15 @@ def build_parser():
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-antithetic", action="store_true")
     p.add_argument("--control-variate", action="store_true")
+    p.add_argument("--sampler", choices=["pseudo", "sobol"], default="pseudo",
+                   help="pseudo-random or randomized quasi-random (Sobol + Brownian bridge)")
+    p.add_argument("--replicates", type=int, default=16, help="Sobol scramblings for the error estimate")
     p.add_argument("--greeks", action="store_true", help="also estimate Greeks")
+    p.add_argument("--greeks-method", default="bump",
+                   choices=["bump", "pathwise", "lr", "likelihood_ratio", "auto"])
+    p.add_argument("--native", action="store_true",
+                   help="also price with the multithreaded C++ engine (must be built)")
+    p.add_argument("--threads", type=int, default=0, help="threads for --native (0 = all cores)")
     p.add_argument("--average", choices=["arithmetic", "geometric"], default="arithmetic")
     p.add_argument("--barrier", type=float, default=120.0)
     p.add_argument("--barrier-type", default="up-and-out",
@@ -53,7 +61,8 @@ def main(argv=None):
     option = make_option(a)
     pricer = MonteCarloPricer(model, n_paths=a.paths, n_steps=a.steps,
                               antithetic=not a.no_antithetic,
-                              control_variate=a.control_variate, seed=a.seed)
+                              control_variate=a.control_variate, seed=a.seed,
+                              sampler=a.sampler, qmc_replicates=a.replicates)
 
     t0 = time.perf_counter()
     result = pricer.price(option)
@@ -69,13 +78,22 @@ def main(argv=None):
         eu = black_scholes_price(a.S0, a.K, a.T, a.r, a.sigma, a.q, a.kind)
         print(f"European equivalent (BS): {eu:.6f}  -> early-exercise premium ~ {result.price - eu:.6f}")
 
+    if a.native:
+        from .native import price_native
+
+        res, sec, used = price_native(model, option, a.paths, a.steps, not a.no_antithetic,
+                                      a.seed, a.threads, return_timing=True)
+        print(f"C++ engine:  {res}  [{sec:.2f}s, {used} threads]")
+
     if a.greeks:
-        g = mc_greeks(pricer, option)
+        g, err = mc_greeks(pricer, option, method=a.greeks_method, return_errors=True)
         bs = black_scholes_greeks(a.S0, a.K, a.T, a.r, a.sigma, a.q, a.kind) if a.style == "european" else {}
-        print("\nGreek       Monte Carlo" + ("   Black-Scholes" if bs else ""))
+        print(f"\nGreeks by {a.greeks_method}")
+        print(f"{'Greek':<10}{'Monte Carlo':>13}{'s.e.':>11}" + (f"{'Black-Scholes':>16}" if bs else ""))
         for name in ("delta", "gamma", "vega", "theta", "rho"):
             if name in g:
-                line = f"{name:<10}{g[name]:>13.6f}"
+                se = f"{err[name]:>11.6f}" if name in err else " " * 11
+                line = f"{name:<10}{g[name]:>13.6f}{se}"
                 if name in bs:
                     line += f"{bs[name]:>16.6f}"
                 print(line)
