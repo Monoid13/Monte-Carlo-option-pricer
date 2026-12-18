@@ -319,3 +319,10 @@ def test_cli_sobol_and_greek_methods(capsys):
           "--greeks", "--greeks-method", "pathwise"])
     out = capsys.readouterr().out
     assert "Monte Carlo" in out and "pathwise" in out and "vega" in out
+
+
+def test_estimator_theta_with_control_variate():
+    pricer = MonteCarloPricer(MODEL, 50_000, 1, control_variate=True, seed=4)
+    bs = black_scholes_greeks(S0, K, T, R, SIGMA)
+    for method in ("pathwise", "lr"):
+        assert mc_greeks(pricer, EuropeanOption(K, T), method=method)["theta"] == pytest.approx(bs["theta"], rel=0.05)

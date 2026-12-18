@@ -77,7 +77,10 @@ def mc_greeks(
         greeks, errors = _bump_greeks(pricer, option, rel_spot_bump, vol_bump, rate_bump)
     else:
         greeks, errors = _estimator_greeks(pricer, option, method)
-        theta = _theta(pricer if pricer.seed is not None else pricer.with_seed(_fresh_seed()), option, greeks["price"])
+        # Difference two prices from the same estimator (and control variate), not
+        # the estimator's price against a control-variate price.
+        seeded = pricer if pricer.seed is not None else pricer.with_seed(_fresh_seed())
+        theta = _theta(seeded, option, seeded.price(option).price)
         if theta is not None:
             greeks["theta"] = theta
     return (greeks, errors) if return_errors else greeks
